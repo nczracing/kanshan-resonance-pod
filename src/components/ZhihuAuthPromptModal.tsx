@@ -1,12 +1,14 @@
 'use client';
 
 import React from 'react';
-import { AlertCircle, LogIn, ShieldCheck, X } from 'lucide-react';
+import { LogIn, ShieldCheck } from 'lucide-react';
+import ModalSheet, { sheetPrimaryButton, sheetSecondaryButton } from '@/components/ModalSheet';
 
 interface ZhihuAuthPromptModalProps {
   isOpen: boolean;
   authorName?: string | null;
   oauthConfigured: boolean;
+  standalone?: boolean;
   isAuthorizing?: boolean;
   errorMessage?: string | null;
   onAuthorize: () => void;
@@ -18,93 +20,51 @@ export default function ZhihuAuthPromptModal({
   isOpen,
   authorName,
   oauthConfigured,
+  standalone = false,
   isAuthorizing = false,
   errorMessage,
   onAuthorize,
   onDemoAuthorize,
   onClose,
 }: ZhihuAuthPromptModalProps) {
-  if (!isOpen) return null;
-
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#EBF3FF] text-[#0066FF]">
-              <ShieldCheck className="h-4.5 w-4.5" />
-            </div>
-            <h2 className="text-base font-bold text-slate-900">需要授权知乎账号</h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
-          >
-            <X className="h-5 w-5" />
+    <ModalSheet
+      isOpen={isOpen}
+      title={oauthConfigured ? '知乎账号授权' : '演示授权'}
+      icon={<ShieldCheck className="size-5" />}
+      size="sm"
+      busy={isAuthorizing}
+      onClose={onClose}
+      footer={(
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={onClose} disabled={isAuthorizing} className={sheetSecondaryButton}>
+            取消
           </button>
-        </div>
-
-        <p className="text-sm leading-relaxed text-slate-600">
-          {authorName
-            ? `关注答主「${authorName}」前，请先授权登录你的知乎账号。授权完成后将同步关注状态。`
-            : '授权知乎账号后，即可关注答主并在时间胶囊中展示知乎认证身份。'}
-        </p>
-
-        {!oauthConfigured && (
-          <div className="mt-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs leading-relaxed text-amber-900">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-            <span>
-              当前环境尚未配置知乎 OAuth 凭证（ZHIHU_OAUTH_APP_ID / ZHIHU_OAUTH_APP_KEY），暂无法跳转真实知乎授权页；你可先使用演示授权体验完整关注流程。
-            </span>
-          </div>
-        )}
-
-        {errorMessage && (
-          <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-            {errorMessage}
-          </div>
-        )}
-
-        <div className="mt-6 flex items-center justify-end gap-2.5">
           <button
             type="button"
-            onClick={onClose}
+            onClick={oauthConfigured ? onAuthorize : onDemoAuthorize}
             disabled={isAuthorizing}
-            className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+            className={`${sheetPrimaryButton} flex-1 sm:flex-none sm:px-5`}
           >
-            暂不授权
+            <LogIn className="size-4" aria-hidden="true" />
+            {isAuthorizing ? '授权中…' : oauthConfigured ? '前往知乎授权' : '演示授权并继续'}
           </button>
-
-          {oauthConfigured ? (
-            <button
-              type="button"
-              onClick={onAuthorize}
-              disabled={isAuthorizing}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0066FF] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-[#005CE6] active:scale-95 disabled:opacity-50"
-            >
-              <LogIn className="h-3.5 w-3.5" />
-              前往知乎授权
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onDemoAuthorize}
-              disabled={isAuthorizing}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0066FF] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-[#005CE6] active:scale-95 disabled:opacity-50"
-            >
-              <LogIn className="h-3.5 w-3.5" />
-              {isAuthorizing ? '授权中…' : '演示授权并继续'}
-            </button>
-          )}
         </div>
-      </div>
-    </div>
+      )}
+    >
+      <p className="break-words text-sm leading-relaxed text-[#3d574b]">
+        {authorName
+          ? `登录后即可关注答主「${authorName}」。`
+          : '登录后可以关注答主，并在封存时间胶囊时显示账号身份。'}
+      </p>
+      {!oauthConfigured && (
+        <p className="mt-3 rounded-xl border border-[#dce2d5] bg-[#edf1e8] px-3 py-2.5 text-sm leading-relaxed text-[#3d574b]">
+          {standalone ? '当前使用本机演示账号，关注状态保存在本机。' : '当前服务提供演示授权，关注状态记录在本浏览器中。'}
+        </p>
+      )}
+      {errorMessage && (
+        <p role="alert" className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm text-rose-700">{errorMessage}</p>
+      )}
+    </ModalSheet>
   );
 }

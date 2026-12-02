@@ -5,9 +5,39 @@
 
 ---
 
+## 手机端
+
+- 手机界面使用单列阅读、底部导航和段落同频页。返回阅读会回到原来的滚动位置。
+- Android 安装包与单文件 HTML 预览内置 5 篇精选文章、29 个段落、29 组观点与 15 条收录批注。内置文章的信号和新批注保存在当前设备，粘贴导入的文章和相关批注保留在本次会话。正式知乎授权、在线检索和 Agnes AI 使用下方的 Next.js 服务。
+- 共振卡可导出 PNG。安装包还支持 Android 系统保存和分享，手机浏览器可使用系统支持的分享能力。
+
+### 生成离线移动版
+
+使用 Node.js 22 或以上版本，在源码根目录运行：
+
+```bash
+npm ci --ignore-scripts
+npm run build:mobile -- --html
+```
+
+`mobile-dist/` 是 Android 安装包使用的 Web 资源。`mobile-preview.html` 可直接在 Edge 或 Chrome 中打开，打开后可断网阅读。用于 Android 重打包的入口和签名说明见 [android/README.md](android/README.md)。
+
+### 本地运行在线版
+
+```bash
+npm ci --ignore-scripts
+npm run seed
+npm run build
+npm run start
+```
+
+服务器凭据按下文生产部署指引配置。手机访问已部署的 HTTPS 地址时会自动使用手机界面，也可在 Android 应用的「设置 → 在线服务地址」中打开。服务未配置知乎或 Agnes 时，界面按已有逻辑使用可用的本地数据和摘要。
+
+---
+
 ## 一、技术栈与核心目录
 
-- **前端交互**：Next.js 14 (App Router) + TypeScript + Tailwind CSS + Lucide React + `html-to-image`
+- **前端交互**：Next.js 14 (App Router) + TypeScript + Tailwind CSS + Lucide React，使用 Canvas 生成共振卡
 - **后端路由**：Next.js Route Handlers (`/api/*`)
 - **数据存储**：SQLite (`better-sqlite3`，通过 `DATABASE_URL` 支持平滑迁移至 Supabase / PostgreSQL)
 - **核心目录**：

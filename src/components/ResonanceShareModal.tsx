@@ -1,9 +1,9 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { toPng } from 'html-to-image';
-import QRCode from 'qrcode';
-import { Check, Copy, Download, Sparkles, X } from 'lucide-react';
+import { Check, Copy, Download, Share2, Sparkles } from 'lucide-react';
+import ModalSheet, { sheetPrimaryButton, sheetSecondaryButton } from '@/components/ModalSheet';
+import { getAssetUrl } from '@/lib/app-fetch';
 import type { ArticleRecord, ParagraphRecord } from '@/lib/db';
 import { KANSHAN_ASSETS } from '@/lib/fsm';
 
@@ -11,204 +11,248 @@ interface ResonanceShareModalProps {
   isOpen: boolean;
   article: ArticleRecord | null;
   highlightedParagraphs: ParagraphRecord[];
+  highlightCount?: number;
+  standalone?: boolean;
   onClose: () => void;
+}
+
+interface Poster {
+  file: File;
+  previewUrl: string;
+}
+
+interface ImageBridge {
+  sharePng(dataUrl: string, filename: string): void;
+  savePng(dataUrl: string, filename: string): void;
+}
+
+function getImageBridge() {
+  return typeof window === 'undefined'
+    ? undefined
+    : (window as Window & { KanshanAndroid?: ImageBridge }).KanshanAndroid;
+}
+
+function getQrDestination(articleId: string, sourceUrl: string, isFeatured: boolean, standalone: boolean) {
+  if (!isFeatured) return null;
+
+  const page = new URL(window.location.href);
+  if (!standalone && !['localhost', '127.0.0.1', '[::1]'].includes(page.hostname)) {
+    page.search = '';
+    page.hash = '';
+    page.searchParams.set('article', articleId);
+    return { url: page.href, label: '扫码共读' };
+  }
+
+  try {
+    const source = new URL(sourceUrl);
+    if (source.protocol === 'https:' && (source.hostname === 'zhihu.com' || source.hostname.endsWith('.zhihu.com'))) {
+      source.search = '';
+      return { url: source.href, label: '知乎原文' };
+    }
+  } catch {
+    // Demo material may have no public source link.
+  }
+  return null;
+}
+
+function readDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
 }
 
 export default function ResonanceShareModal({
   isOpen,
   article,
   highlightedParagraphs,
+  highlightCount = highlightedParagraphs.length,
+  standalone = false,
   onClose,
 }: ResonanceShareModalProps) {
-  const cardRef = useRef<HTMLDivElement>(null);
-  const [idleGifFailed, setIdleGifFailed] = useState(false);
-  const [isExporting, setIsExporting] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [poster, setPoster] = useState<Poster | null>(null);
+  const [renderError, setRenderError] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'complete' | 'manual'>('idle');
+  const [renderAttempt, setRenderAttempt] = useState(0);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const copyFieldRef = useRef<HTMLTextAreaElement>(null);
+
+  const articleId = article?.id;
+  const title = article?.title ?? '';
+  const author = article?.author_name ?? '';
+  const authorBadge = article?.author_badge;
+  const sourceUrl = article?.source_url ?? '';
+  const isFeatured = article?.is_prewarmed === 1;
+  const count = article?.active_readers_count ?? 0;
+  const quote = highlightedParagraphs[0]?.content || '在看山同频舱阅读长文，记录想留给后来读者的思考。';
+  const excerpt = Array.from(quote).slice(0, 140).join('');
+  const posterQuote = excerpt.length < quote.length ? `${excerpt}…` : excerpt;
+  const copyText = `我在「看山同频舱」读了 ${author} 的《${title}》。\n\n摘录一段：\n「${posterQuote}」\n\n#看山同频舱 #同频共振卡`;
 
   useEffect(() => {
-    if (!isOpen || !article?.id) return;
+    setPoster(null);
+    setRenderError(false);
+    setActionError(null);
+    setCopyStatus('idle');
+    if (!isOpen || !articleId) return;
+
     let cancelled = false;
-    const shareUrl = `${window.location.origin}/?article=${encodeURIComponent(article.id)}`;
-    void QRCode.toDataURL(shareUrl, {
-      width: 160,
-      margin: 1,
-      errorCorrectionLevel: 'M',
-      color: { dark: '#0F172A', light: '#FFFFFF' },
-    })
-      .then((url) => {
-        if (!cancelled) setQrDataUrl(url);
+    let previewUrl = '';
+    const qr = getQrDestination(articleId, sourceUrl, isFeatured, standalone);
+    const filename = `kanshan-resonance-${articleId.replace(/[^a-z0-9_-]/gi, '-').slice(0, 80)}.png`;
+
+    void import('./ResonancePoster')
+      .then(({ createResonancePoster }) => createResonancePoster({
+        title,
+        author: authorBadge ? `${author} · ${authorBadge}` : author,
+        quote: posterQuote,
+        highlightCount,
+        footerNote: standalone ? '看山同频舱 · 本机阅读' : `${count.toLocaleString('zh-CN')} 位同频知友`,
+        mascotUrl: getAssetUrl(KANSHAN_ASSETS.IDLE.fallbackSvgPath),
+        qr,
+      }))
+      .then((blob) => {
+        if (cancelled) return;
+        previewUrl = URL.createObjectURL(blob);
+        setPoster({ file: new File([blob], filename, { type: 'image/png' }), previewUrl });
       })
       .catch(() => {
-        if (!cancelled) setQrDataUrl('');
+        if (!cancelled) setRenderError(true);
       });
+
     return () => {
       cancelled = true;
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
     };
-  }, [isOpen, article?.id]);
+  }, [articleId, author, authorBadge, count, highlightCount, isFeatured, isOpen, posterQuote, renderAttempt, sourceUrl, standalone, title]);
 
-  if (!isOpen || !article) return null;
+  useEffect(() => {
+    if (copyStatus === 'manual') {
+      copyFieldRef.current?.focus();
+      copyFieldRef.current?.select();
+    }
+  }, [copyStatus]);
 
-  const primaryQuote =
-    highlightedParagraphs[0]?.content ||
-    '在看山同频舱点亮了属于自己的思考坐标，与跨时空的知友隔空击掌。';
+  const bridge = standalone ? getImageBridge() : undefined;
+  const supportsFileShare = Boolean(poster && typeof navigator.share === 'function' && navigator.canShare?.({ files: [poster.file] }));
+  const canShare = Boolean(bridge?.sharePng || supportsFileShare);
+  const actionIcons = canShare ? 'hidden min-[360px]:inline-block' : '';
 
-  const matchedReaders = Math.max(
-    article.active_readers_count,
-    highlightedParagraphs.reduce(
-      (sum, p) => sum + p.resonance_count + p.confused_count + p.debate_count,
-      12
-    )
-  );
-
-  const shareCopyText = `我在「看山同频舱」精读了 ${article.author_name} 的长文《${article.title}》，与 ${matchedReaders} 位知友产生了跨时空共鸣。\n\n最击中我的一段话：\n「${primaryQuote.slice(0, 90)}${primaryQuote.length > 90 ? '…' : ''}」\n\n#看山同频舱 #知乎灵魂共振器 #知乎黑客松S3`;
-
-  async function handleDownloadPng() {
-    if (!cardRef.current || isExporting) return;
-    setIsExporting(true);
+  async function handleSave() {
+    if (!poster) return;
+    setActionError(null);
     try {
-      const dataUrl = await toPng(cardRef.current, {
-        cacheBust: true,
-        pixelRatio: 2,
-      });
+      if (bridge?.savePng) {
+        bridge.savePng(await readDataUrl(poster.file), poster.file.name);
+        return;
+      }
+
       const link = document.createElement('a');
-      link.download = `kanshan-resonance-${article?.id || 'card'}.png`;
-      link.href = dataUrl;
+      link.download = poster.file.name;
+      link.href = poster.previewUrl;
+      document.body.append(link);
       link.click();
-    } finally {
-      setIsExporting(false);
+      link.remove();
+    } catch {
+      setActionError('海报保存失败，请重试。');
     }
   }
 
-  async function handleCopyText() {
+  async function handleShare() {
+    if (!poster) return;
+    setActionError(null);
     try {
-      await navigator.clipboard.writeText(shareCopyText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (bridge?.sharePng) {
+        bridge.sharePng(await readDataUrl(poster.file), poster.file.name);
+      } else if (supportsFileShare) {
+        await navigator.share({ title: '看山同频共振卡', files: [poster.file] });
+      }
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        setActionError('暂时无法打开分享，请保存海报后再发送。');
+      }
+    }
+  }
+
+  async function handleCopy() {
+    try {
+      await navigator.clipboard.writeText(copyText);
+      setCopyStatus('complete');
+      return;
     } catch {
-      // ignore clipboard failure
+      // Older WebViews may only offer selection-based clipboard access.
+    }
+
+    const text = document.createElement('textarea');
+    const trigger = document.activeElement;
+    text.value = copyText;
+    text.setAttribute('readonly', '');
+    text.style.cssText = 'position:absolute;opacity:0;pointer-events:none;';
+    contentRef.current?.append(text);
+    text.select();
+    try {
+      setCopyStatus(document.execCommand('copy') ? 'complete' : 'manual');
+    } catch {
+      setCopyStatus('manual');
+    } finally {
+      text.remove();
+      if (trigger instanceof HTMLElement) trigger.focus({ preventScroll: true });
     }
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl">
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-5 w-5 text-[#0066FF]" />
-            <h2 className="text-base font-bold text-slate-900">《知乎同频共振卡》预览</h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        {/* Exportable Poster Card */}
-        <div
-          ref={cardRef}
-          className="overflow-hidden rounded-2xl border border-blue-100 bg-gradient-to-br from-[#F0F7FF] via-white to-[#EBF3FF] p-6 shadow-inner"
-        >
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1 rounded-full bg-[#0066FF] px-3 py-1 text-[11px] font-semibold text-white">
-              看山同频舱 · 灵魂共振卡
-            </span>
-            <span className="text-xs font-medium text-slate-500">
-              已点亮 {Math.max(1, highlightedParagraphs.length)} 处高光段落
-            </span>
-          </div>
-
-          <h3 className="mt-4 text-lg font-bold leading-snug text-slate-900">
-            {article.title}
-          </h3>
-          <p className="mt-1 text-xs text-slate-500">
-            答主：{article.author_name} · {article.author_badge}
-          </p>
-
-          <blockquote className="mt-4 rounded-xl border-l-4 border-[#0066FF] bg-white/90 p-4 text-xs leading-relaxed text-slate-700 shadow-2xs">
-            “{primaryQuote.slice(0, 140)}
-            {primaryQuote.length > 140 ? '…' : ''}”
-          </blockquote>
-
-          <div className="mt-5 flex items-center justify-between border-t border-blue-100 pt-4">
-            <div className="flex items-center gap-3">
-              {/* Reserved 72px x 72px transparent KanShan idle.gif slot */}
-              <div className="flex h-[72px] w-[72px] shrink-0 items-center justify-center rounded-xl bg-white/70 p-1 shadow-2xs">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={
-                    idleGifFailed
-                      ? KANSHAN_ASSETS.IDLE.fallbackSvgPath
-                      : KANSHAN_ASSETS.IDLE.gifPath
-                  }
-                  alt="刘看山同频插画"
-                  onError={() => setIdleGifFailed(true)}
-                  className="h-full w-full object-contain"
-                />
-              </div>
-              <div>
-                <div className="text-sm font-bold text-[#0066FF]">
-                  {matchedReaders.toLocaleString()} 位同频知友
-                </div>
-                <div className="mt-0.5 text-[11px] text-slate-500">
-                  曾在这篇文章里留下共鸣与思考
-                </div>
-              </div>
-            </div>
-
-            {/* Scannable QR Code linking to current article */}
-            <div className="flex flex-col items-center">
-              <div className="flex h-16 w-16 items-center justify-center overflow-hidden rounded-lg border border-slate-200 bg-white p-1">
-                {qrDataUrl ? (
-                  /* eslint-disable-next-line @next/next/no-img-element */
-                  <img
-                    src={qrDataUrl}
-                    alt="扫码同频阅读"
-                    className="h-full w-full object-contain"
-                  />
-                ) : (
-                  <div className="h-full w-full animate-pulse rounded bg-slate-100" />
-                )}
-              </div>
-              <span className="mt-1 text-[9px] text-slate-400">扫码同频阅读</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Action Buttons */}
-        <div className="mt-4 flex flex-col gap-2 sm:flex-row">
-          <button
-            type="button"
-            onClick={handleDownloadPng}
-            disabled={isExporting}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#0066FF] px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-[#005CE6] disabled:opacity-50"
-          >
-            <Download className="h-4 w-4" />
-            {isExporting ? '正在渲染高清海报…' : '下载高清 PNG 海报'}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleCopyText}
-            className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
-          >
-            {copied ? (
-              <>
-                <Check className="h-4 w-4 text-emerald-600" />
-                已复制知乎想法文案
-              </>
-            ) : (
-              <>
-                <Copy className="h-4 w-4" />
-                复制知乎想法推荐文案
-              </>
+    <ModalSheet
+      isOpen={isOpen && Boolean(article)}
+      title="同频共振卡"
+      icon={<Sparkles className="size-5" />}
+      onClose={onClose}
+      footer={(
+        <div>
+          {actionError && <p className="mb-2 text-sm text-rose-700" role="alert">{actionError}</p>}
+          <div className={`grid gap-2 ${canShare ? 'grid-cols-3' : 'grid-cols-2'}`}>
+            {canShare && (
+              <button type="button" onClick={() => void handleShare()} disabled={!poster} className={`${sheetPrimaryButton} !gap-1.5 !px-2`}>
+                <Share2 className={`size-4 ${actionIcons}`} aria-hidden="true" />
+                分享海报
+              </button>
             )}
-          </button>
+            <button type="button" onClick={() => void handleSave()} disabled={!poster} className={`${canShare ? sheetSecondaryButton : sheetPrimaryButton} !gap-1.5 !px-2`}>
+              <Download className={`size-4 ${actionIcons}`} aria-hidden="true" />
+              保存海报
+            </button>
+            <button type="button" onClick={() => void handleCopy()} className={`${sheetSecondaryButton} !gap-1.5 !px-2`}>
+              {copyStatus === 'complete'
+                ? <Check className={`size-4 text-emerald-700 ${actionIcons}`} aria-hidden="true" />
+                : <Copy className={`size-4 ${actionIcons}`} aria-hidden="true" />}
+              {copyStatus === 'complete' ? '已复制' : '复制文案'}
+            </button>
+          </div>
         </div>
+      )}
+    >
+      <div ref={contentRef}>
+        {poster ? (
+          /* eslint-disable-next-line @next/next/no-img-element */
+          <img src={poster.previewUrl} alt={`《${title}》共振卡，已点亮 ${highlightCount} 段。摘录：${posterQuote}`} className="block h-auto w-full rounded-2xl border border-[#dce2d5]" />
+        ) : (
+          <div className="flex min-h-[156px] flex-col items-center justify-center gap-3 rounded-2xl border border-[#dce2d5] bg-[#edf1e8] p-4 text-center text-sm text-[#3d574b]">
+            <p role="status">{renderError ? '海报生成失败。' : '正在生成海报…'}</p>
+            {renderError && (
+              <button type="button" onClick={() => setRenderAttempt((attempt) => attempt + 1)} className={sheetSecondaryButton}>重新生成</button>
+            )}
+          </div>
+        )}
+        {copyStatus === 'manual' && (
+          <label className="mt-3 block text-sm text-slate-700">
+            长按选择并复制文案
+            <textarea ref={copyFieldRef} readOnly value={copyText} rows={5} className="mt-1 block w-full rounded-xl border border-slate-200 p-3 text-base" />
+          </label>
+        )}
+        <span className="sr-only" role="status">{copyStatus === 'complete' ? '文案已复制' : ''}</span>
       </div>
-    </div>
+    </ModalSheet>
   );
 }

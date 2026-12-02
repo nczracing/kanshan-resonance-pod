@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">看山同频舱</string>
+    <string name="share_poster">分享同频海报</string>
+    <string name="poster_failed">无法处理这张海报，请重试</string>
+    <string name="poster_saved">海报已保存</string>
+    <string name="no_browser">设备上没有可打开此链接的浏览器</string>
+    <string name="reload_app">重新打开同频舱</string>
+</resources>

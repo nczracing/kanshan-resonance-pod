@@ -1,19 +1,10 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  BadgeCheck,
-  BookMarked,
-  LogIn,
-  PlusCircle,
-  Radio,
-  Sparkles,
-} from 'lucide-react';
-import ArticleImportModal from '@/components/ArticleImportModal';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ArticleReader from '@/components/ArticleReader';
 import KanshanPod from '@/components/KanshanPod';
-import ResonanceShareModal from '@/components/ResonanceShareModal';
-import ZhihuAuthPromptModal from '@/components/ZhihuAuthPromptModal';
+import ReaderNavigation, { CompanionBanner } from '@/components/ReaderNavigation';
+import { appFetch, isStandalone } from '@/lib/app-fetch';
 import type {
   ArticleRecord,
   ParagraphRecord,
@@ -40,6 +31,19 @@ interface AuthStatus {
 const USER_SIGNALS_STORAGE_KEY = 'kanshan_user_signals_v1';
 const FOLLOWED_AUTHORS_STORAGE_KEY = 'kanshan_followed_authors_v1';
 const PENDING_FOLLOW_SESSION_KEY = 'kanshan_pending_follow_author_v1';
+const LAST_ARTICLE_KEY = 'kanshan_last_article_v1';
+const MOBILE_LAYOUT = '(max-width: 899px)';
+const ArticleImportModal = lazy(() => import('@/components/ArticleImportModal'));
+const ResonanceShareModal = lazy(() => import('@/components/ResonanceShareModal'));
+const ZhihuAuthPromptModal = lazy(() => import('@/components/ZhihuAuthPromptModal'));
+
+interface ResonanceResult {
+  paragraph: ParagraphRecord;
+  paragraphSummary?: string;
+  paragraphSummarySource?: 'agnes' | 'local';
+  capsules: TimeCapsuleRecord[];
+  viewpoint: ResolvedViewpointResponse;
+}
 
 function createEphemeralSessionId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -57,6 +61,7 @@ function getArticleAuthorKey(article: ArticleRecord | null): string | null {
 }
 
 export default function HomePage() {
+  const standalone = isStandalone();
   const [articles, setArticles] = useState<ArticleRecord[]>([]);
   const [currentArticle, setCurrentArticle] = useState<ArticleRecord | null>(null);
   const [paragraphs, setParagraphs] = useState<ParagraphRecord[]>([]);
@@ -67,6 +72,12 @@ export default function HomePage() {
   const [capsules, setCapsules] = useState<TimeCapsuleRecord[]>([]);
   const [viewpoint, setViewpoint] = useState<ResolvedViewpointResponse | null>(null);
   const [isQuerying, setIsQuerying] = useState(false);
+  const [queryError, setQueryError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
+  const [panel, setPanel] = useState<'read' | 'pod'>('read');
+  const [pendingSignal, setPendingSignal] = useState<string | null>(null);
 
   const [kanshanState, setKanshanState] = useState<KanshanState>('GREETING');
   const [bubbleText, setBubbleText] = useState<string>(KANSHAN_ASSETS.GREETING.defaultBubble);
@@ -91,6 +102,52 @@ export default function HomePage() {
   const kanshanStateRef = useRef<KanshanState>(kanshanState);
   const ephemeralSessionIdRef = useRef<string>('');
   const articlesRef = useRef<ArticleRecord[]>(articles);
+  const articleRequestRef = useRef<AbortController | null>(null);
+  const queryRequestRef = useRef<AbortController | null>(null);
+  const querySequenceRef = useRef(0);
+  const paragraphRef = useRef<ParagraphRecord | null>(null);
+  const signalMutationRef = useRef(false);
+  const readingScrollRef = useRef(0);
+  const temporaryParagraphsRef = useRef(new Set<string>());
+  const panelRef = useRef<'read' | 'pod'>('read');
+  const nextScrollRef = useRef<number | null>(null);
+
+  const openRead = useCallback(() => {
+    if (panelRef.current === 'read') return;
+    if (matchMedia(MOBILE_LAYOUT).matches) nextScrollRef.current = readingScrollRef.current;
+    panelRef.current = 'read';
+    setPanel('read');
+  }, []);
+
+  const openPod = useCallback(() => {
+    if (!matchMedia(MOBILE_LAYOUT).matches) {
+      document.getElementById('kanshan-pod')?.focus({ preventScroll: true });
+      return;
+    }
+    if (panelRef.current === 'pod') return;
+    readingScrollRef.current = window.scrollY;
+    nextScrollRef.current = 0;
+    panelRef.current = 'pod';
+    setPanel('pod');
+  }, []);
+
+  useEffect(() => {
+    const savedScroll = nextScrollRef.current;
+    nextScrollRef.current = null;
+    if (savedScroll !== null) window.scrollTo(0, savedScroll);
+  }, [panel, currentArticle?.id]);
+
+  useEffect(() => {
+    const handleBack = (event: Event) => {
+      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if (panelRef.current === 'pod' && matchMedia(MOBILE_LAYOUT).matches) {
+        event.preventDefault();
+        openRead();
+      }
+    };
+    window.addEventListener('kanshan:back', handleBack);
+    return () => window.removeEventListener('kanshan:back', handleBack);
+  }, [openRead]);
 
   useEffect(() => {
     kanshanStateRef.current = kanshanState;
@@ -133,7 +190,9 @@ export default function HomePage() {
 
   const persistUserSignals = useCallback((next: Record<string, SignalType[]>) => {
     try {
-      window.localStorage.setItem(USER_SIGNALS_STORAGE_KEY, JSON.stringify(next));
+      const persistent = Object.fromEntries(Object.entries(next)
+        .filter(([id]) => !temporaryParagraphsRef.current.has(id)));
+      window.localStorage.setItem(USER_SIGNALS_STORAGE_KEY, JSON.stringify(persistent));
     } catch {
       // ignore storage errors
     }
@@ -190,6 +249,7 @@ export default function HomePage() {
   }, []);
 
   const enterSleepyMode = useCallback(() => {
+    if (document.hidden || kanshanStateRef.current === 'CONFUSED' || kanshanStateRef.current === 'TYPING') return;
     clearFsmTimer();
     clearSleepyWakeTimer();
     if (sleepyTimerRef.current) {
@@ -216,7 +276,7 @@ export default function HomePage() {
   }, [clearFsmTimer, clearSleepyWakeTimer]);
 
   const resetSleepyTimer = useCallback(() => {
-    if (kanshanStateRef.current === 'SLEEPY') return;
+    if (document.hidden || kanshanStateRef.current === 'SLEEPY') return;
     if (sleepyTimerRef.current) {
       clearTimeout(sleepyTimerRef.current);
     }
@@ -242,21 +302,33 @@ export default function HomePage() {
       clearFsmTimer();
       clearSleepyWakeTimer();
       setKanshanState('GREETING');
-      setBubbleText(getGreetingBubble(readersCount));
+      setBubbleText(standalone
+        ? '嗨！我是看山。点「看同频」就能读到这段的摘要和批注。'
+        : getGreetingBubble(readersCount));
       fsmTimerRef.current = setTimeout(() => {
         setKanshanState('IDLE');
         setBubbleText(KANSHAN_ASSETS.IDLE.defaultBubble);
       }, FSM_TIMINGS.GREETING_MS);
     },
-    [clearFsmTimer, clearSleepyWakeTimer]
+    [clearFsmTimer, clearSleepyWakeTimer, standalone]
   );
 
-  // Inactivity timer + Alt+S (stays asleep 1-3 min; passive mousemove/scroll does NOT wake)
+  // Update the inactivity timer in the foreground without rescheduling it on every scroll event.
   useEffect(() => {
     resetSleepyTimer();
+    let lastActivity = 0;
 
     const handlePassiveActivity = () => {
-      if (kanshanStateRef.current !== 'SLEEPY') {
+      if (Date.now() - lastActivity > 800) {
+        lastActivity = Date.now();
+        resetSleepyTimer();
+      }
+    };
+    const handleVisibility = () => {
+      if (document.hidden && sleepyTimerRef.current) {
+        clearTimeout(sleepyTimerRef.current);
+        sleepyTimerRef.current = null;
+      } else {
         resetSleepyTimer();
       }
     };
@@ -268,278 +340,258 @@ export default function HomePage() {
       }
     };
 
-    window.addEventListener('mousemove', handlePassiveActivity, { passive: true });
+    window.addEventListener('pointerdown', handlePassiveActivity, { passive: true });
     window.addEventListener('scroll', handlePassiveActivity, { passive: true });
     window.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       if (sleepyTimerRef.current) clearTimeout(sleepyTimerRef.current);
       clearSleepyWakeTimer();
-      window.removeEventListener('mousemove', handlePassiveActivity);
+      window.removeEventListener('pointerdown', handlePassiveActivity);
       window.removeEventListener('scroll', handlePassiveActivity);
       window.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [clearSleepyWakeTimer, enterSleepyMode, resetSleepyTimer]);
 
-  const loadArticleById = useCallback(
-    async (articleId: string) => {
-      const sid = getOrCreateSessionId();
-      const res = await fetch(
-        `/api/article/parse?id=${encodeURIComponent(articleId)}&sessionId=${encodeURIComponent(sid)}`
-      );
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        article: ArticleRecord;
-        paragraphs: ParagraphRecord[];
-      };
-      setCurrentArticle(data.article);
-      setParagraphs(data.paragraphs);
-      setActiveParagraph(null);
-      setParagraphSummary(null);
-      setParagraphSummarySource(null);
-      setCapsules([]);
-      setViewpoint(null);
-      triggerGreeting(data.article.active_readers_count);
-    },
-    [getOrCreateSessionId, triggerGreeting]
-  );
+  const showArticle = useCallback((article: ArticleRecord, rows: ParagraphRecord[]) => {
+    querySequenceRef.current += 1;
+    queryRequestRef.current?.abort();
+    paragraphRef.current = null;
+    setCurrentArticle(article);
+    setParagraphs(rows);
+    if (article.is_ephemeral) rows.forEach(({ id }) => temporaryParagraphsRef.current.add(id));
+    setActiveParagraph(null);
+    setIsQuerying(false);
+    setQueryError(null);
+    setParagraphSummary(null);
+    setParagraphSummarySource(null);
+    setCapsules([]);
+    setViewpoint(null);
+    readingScrollRef.current = 0;
+    openRead();
+    nextScrollRef.current = 0;
+    try {
+      if (!article.is_ephemeral) localStorage.setItem(LAST_ARTICLE_KEY, article.id);
+    } catch {
+      // Reading still works when storage is unavailable.
+    }
+    triggerGreeting(article.active_readers_count);
+  }, [openRead, triggerGreeting]);
 
-  // Purge temporary demo/guest uploaded articles when leaving or closing the site
+  const loadArticleById = useCallback(async (articleId: string) => {
+    articleRequestRef.current?.abort();
+    const request = new AbortController();
+    articleRequestRef.current = request;
+    try {
+      const sid = getOrCreateSessionId();
+      const res = await appFetch(
+        `/api/article/parse?id=${encodeURIComponent(articleId)}&sessionId=${encodeURIComponent(sid)}`,
+        { signal: request.signal },
+      );
+      if (!res.ok) return false;
+      const data = await res.json() as { article: ArticleRecord; paragraphs: ParagraphRecord[] };
+      if (request.signal.aborted) return false;
+      showArticle(data.article, data.paragraphs);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [getOrCreateSessionId, showArticle]);
+
   useEffect(() => {
     getOrCreateSessionId();
-    const handlePageHide = () => {
+    const handlePageHide = (event: PageTransitionEvent) => {
       const sid = ephemeralSessionIdRef.current;
-      if (!sid) return;
-      if (articlesRef.current.some((art) => art.is_ephemeral === 1)) {
-        navigator.sendBeacon(
-          `/api/article/parse?action=clear_ephemeral&sessionId=${encodeURIComponent(sid)}`
-        );
-      }
+      if (event.persisted || !sid || !articlesRef.current.some((article) => article.is_ephemeral === 1)) return;
+      const url = `/api/article/parse?action=clear_ephemeral&sessionId=${encodeURIComponent(sid)}`;
+      if (standalone) return; // Temporary imports exist only in the current app session.
+      navigator.sendBeacon?.(url);
     };
     window.addEventListener('pagehide', handlePageHide);
-    return () => {
-      window.removeEventListener('pagehide', handlePageHide);
-    };
-  }, [getOrCreateSessionId]);
+    return () => window.removeEventListener('pagehide', handlePageHide);
+  }, [getOrCreateSessionId, standalone]);
 
-  // Initial load: articles + auth status
   useEffect(() => {
-    let mounted = true;
-    async function bootstrap() {
-      const sid = getOrCreateSessionId();
-      const [artRes, authRes] = await Promise.all([
-        fetch(`/api/article/parse?sessionId=${encodeURIComponent(sid)}`),
-        fetch('/api/auth/zhihu?action=status'),
-      ]);
+    const request = new AbortController();
+    setIsLoading(true);
+    setLoadError(null);
+    const sid = getOrCreateSessionId();
 
-      if (!mounted) return;
-
-      if (artRes.ok) {
-        const data = (await artRes.json()) as {
-          articles: ArticleRecord[];
-          runtimeStatus: ZhihuRuntimeStatus;
-        };
+    async function bootstrapArticles() {
+      try {
+        const res = await appFetch(`/api/article/parse?sessionId=${encodeURIComponent(sid)}`, { signal: request.signal });
+        if (!res.ok) throw new Error();
+        const data = await res.json() as { articles: ArticleRecord[]; runtimeStatus: ZhihuRuntimeStatus };
+        if (request.signal.aborted) return;
         setArticles(data.articles);
         setRuntimeStatus(data.runtimeStatus);
         setDemoMode(data.runtimeStatus.defaultDemoFallback);
-        if (data.articles.length > 0) {
-          const requestedArticleId = new URLSearchParams(window.location.search)
-            .get('article')
-            ?.trim();
-          const targetId =
-            requestedArticleId &&
-            data.articles.some((item) => item.id === requestedArticleId)
-              ? requestedArticleId
-              : data.articles[0].id;
-          await loadArticleById(targetId);
-        }
+        let saved: string | null = null;
+        try { saved = localStorage.getItem(LAST_ARTICLE_KEY); } catch { /* Browsing still works. */ }
+        const fromLink = new URLSearchParams(location.search).get('article');
+        const target = data.articles.find(({ id }) => id === fromLink)
+          ?? data.articles.find(({ id }) => id === saved)
+          ?? data.articles[0];
+        if (target && !(await loadArticleById(target.id))) throw new Error();
+      } catch {
+        if (!request.signal.aborted) setLoadError('精选文章暂时无法打开。');
+      } finally {
+        if (!request.signal.aborted) setIsLoading(false);
       }
+    }
 
-      if (authRes.ok) {
-        const authData = (await authRes.json()) as AuthStatus;
-        setAuthStatus(authData);
-        if (authData.authenticated && authData.user?.name) {
-          try {
-            const pendingKey = window.sessionStorage.getItem(PENDING_FOLLOW_SESSION_KEY);
-            if (pendingKey) {
-              addFollowedAuthor(authData.user.name, pendingKey);
-              window.sessionStorage.removeItem(PENDING_FOLLOW_SESSION_KEY);
-            }
-          } catch {
-            // ignore sessionStorage errors
+    async function bootstrapAuth() {
+      try {
+        const res = await appFetch('/api/auth/zhihu?action=status', { signal: request.signal });
+        if (!res.ok) return;
+        const data = await res.json() as AuthStatus;
+        if (request.signal.aborted) return;
+        setAuthStatus(data);
+        if (data.authenticated && data.user?.name) {
+          const pendingKey = sessionStorage.getItem(PENDING_FOLLOW_SESSION_KEY);
+          if (pendingKey) {
+            addFollowedAuthor(data.user.name, pendingKey);
+            sessionStorage.removeItem(PENDING_FOLLOW_SESSION_KEY);
           }
         }
+      } catch {
+        // Reading is independent of optional authorization.
       }
     }
 
-    void bootstrap();
+    void bootstrapArticles();
+    void bootstrapAuth();
     return () => {
-      mounted = false;
+      request.abort();
+      articleRequestRef.current?.abort();
+      queryRequestRef.current?.abort();
+      querySequenceRef.current += 1;
       clearFsmTimer();
       clearSleepyWakeTimer();
     };
-  }, [addFollowedAuthor, clearFsmTimer, clearSleepyWakeTimer, getOrCreateSessionId, loadArticleById]);
+  }, [addFollowedAuthor, bootstrapAttempt, clearFsmTimer, clearSleepyWakeTimer, getOrCreateSessionId, loadArticleById]);
 
-  const queryParagraphResonance = useCallback(
-    async (params: {
-      paragraph: ParagraphRecord;
-      signalType?: SignalType;
-      signalDelta?: 1 | -1;
-      forceDeepZhida?: boolean;
-      bubbleOnStart?: string;
-    }) => {
-      const {
-        paragraph,
-        signalType,
-        signalDelta,
-        forceDeepZhida = false,
-        bubbleOnStart,
-      } = params;
-
-      clearFsmTimer();
-      clearSleepyWakeTimer();
-      kanshanStateRef.current = 'CONFUSED';
-      resetSleepyTimer();
-      setActiveParagraph(paragraph);
-      setParagraphSummary(null);
-      setParagraphSummarySource(null);
-      setIsQuerying(true);
-
-      // State 3: CONFUSED (0.8s) -> TYPING -> IDLE
-      setKanshanState('CONFUSED');
-      setBubbleText(
-        bubbleOnStart ??
-          (signalDelta === -1
-            ? '好哒，已帮你收回刚才的那枚信号灯，看看大家的讨论吧～'
-            : getSignalReceivedBubble(signalType ?? 'resonance'))
-      );
-
-      const fetchPromise = fetch('/api/resonance/query', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          paragraphId: paragraph.id,
-          signalType,
-          signalDelta,
-          forceDeepZhida,
-          demoMode,
-        }),
-      }).then(async (r) => {
-        if (!r.ok) throw new Error('QUERY_FAILED');
-        return (await r.json()) as {
-          paragraph: ParagraphRecord;
-          paragraphSummary?: string;
-          paragraphSummarySource?: 'agnes' | 'local';
-          capsules: TimeCapsuleRecord[];
-          viewpoint: ResolvedViewpointResponse;
-        };
-      });
-
-      fsmTimerRef.current = setTimeout(async () => {
-        kanshanStateRef.current = 'TYPING';
-        setKanshanState('TYPING');
-        setBubbleText(KANSHAN_ASSETS.TYPING.defaultBubble);
-        try {
-          const result = await fetchPromise;
-          setParagraphs((prev) =>
-            prev.map((p) => (p.id === result.paragraph.id ? result.paragraph : p))
-          );
-          setActiveParagraph(result.paragraph);
-          setParagraphSummary(result.paragraphSummary ?? null);
-          setParagraphSummarySource(result.paragraphSummarySource ?? null);
-          setCapsules(result.capsules);
-          setViewpoint(result.viewpoint);
-          kanshanStateRef.current = 'IDLE';
-          setKanshanState('IDLE');
-          setBubbleText(getResonanceResultBubble(result.capsules.length));
-        } catch {
-          kanshanStateRef.current = 'IDLE';
-          setKanshanState('IDLE');
-          setBubbleText('信号打捞遇到了一点小波动，再点一次试试看～');
-        } finally {
-          setIsQuerying(false);
-        }
-      }, FSM_TIMINGS.CONFUSED_MS);
-    },
-    [clearFsmTimer, clearSleepyWakeTimer, demoMode, resetSleepyTimer]
-  );
-
-  function handleSelectParagraph(paragraph: ParagraphRecord) {
-    void queryParagraphResonance({
-      paragraph,
-      bubbleOnStart: '正在为你打开这一段的时间胶囊与站内高赞观点…',
-    });
-  }
-
-  function handleToggleSignal(paragraph: ParagraphRecord, signalType: SignalType) {
-    const existing = userSignals[paragraph.id] ?? [];
-    const alreadyLit = existing.includes(signalType);
-    const delta: 1 | -1 = alreadyLit ? -1 : 1;
-
-    const updatedSignalsForPara = alreadyLit
-      ? existing.filter((s) => s !== signalType)
-      : [...existing, signalType];
-
-    const nextMap = { ...userSignals };
-    if (updatedSignalsForPara.length === 0) {
-      delete nextMap[paragraph.id];
-    } else {
-      nextMap[paragraph.id] = updatedSignalsForPara;
-    }
-    setUserSignals(nextMap);
-    persistUserSignals(nextMap);
-
-    void queryParagraphResonance({
-      paragraph,
-      signalType,
-      signalDelta: delta,
-    });
-  }
-
-  async function handleCreateCapsule(
-    signalType: SignalType,
-    content: string
-  ): Promise<{ ok: boolean; error?: string }> {
-    if (!activeParagraph) return { ok: false, error: '请先选择一个段落' };
-
-    const res = await fetch('/api/capsule/create', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        paragraphId: activeParagraph.id,
-        signalType,
-        content,
-      }),
-    });
-
-    const data = (await res.json()) as {
-      capsules?: TimeCapsuleRecord[];
-      paragraph?: ParagraphRecord;
-      error?: string;
-    };
-
-    if (!res.ok || !data.capsules || !data.paragraph) {
-      return { ok: false, error: data.error || '封存失败' };
-    }
-
-    setCapsules(data.capsules);
-    setActiveParagraph(data.paragraph);
-    setParagraphs((prev) =>
-      prev.map((p) => (p.id === data.paragraph!.id ? data.paragraph! : p))
-    );
-
-    // State 4: DRIBBLING (3s) -> IDLE
+  const queryParagraphResonance = useCallback(async ({
+    paragraph, signalType, signalDelta, forceDeepZhida = false,
+  }: {
+    paragraph: ParagraphRecord; signalType?: SignalType; signalDelta?: 1 | -1; forceDeepZhida?: boolean;
+  }) => {
+    const sequence = ++querySequenceRef.current;
+    queryRequestRef.current?.abort();
+    const request = signalDelta ? undefined : new AbortController();
+    queryRequestRef.current = request ?? null;
+    paragraphRef.current = paragraph;
+    setActiveParagraph(paragraph);
+    setQueryError(null);
+    setIsQuerying(true);
+    setParagraphSummary(null);
+    setParagraphSummarySource(null);
+    setCapsules([]);
+    setViewpoint(null);
     clearFsmTimer();
     clearSleepyWakeTimer();
-    resetSleepyTimer();
-    setKanshanState('DRIBBLING');
-    setBubbleText(KANSHAN_ASSETS.DRIBBLING.defaultBubble);
-    fsmTimerRef.current = setTimeout(() => {
-      setKanshanState('IDLE');
-      setBubbleText(KANSHAN_ASSETS.IDLE.defaultBubble);
-    }, FSM_TIMINGS.DRIBBLING_MS);
+    kanshanStateRef.current = 'CONFUSED';
+    setKanshanState('CONFUSED');
+    setBubbleText(signalType && signalDelta === 1 ? getSignalReceivedBubble(signalType) : '我来为你打捞这一段的同频信号。');
+    const typing = setTimeout(() => {
+      if (sequence !== querySequenceRef.current) return;
+      kanshanStateRef.current = 'TYPING';
+      setKanshanState('TYPING');
+      setBubbleText(KANSHAN_ASSETS.TYPING.defaultBubble);
+    }, 180);
 
-    return { ok: true };
+    try {
+      const res = await appFetch('/api/resonance/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: request?.signal,
+        body: JSON.stringify({ paragraphId: paragraph.id, signalType, signalDelta, forceDeepZhida, demoMode }),
+      });
+      if (!res.ok) throw new Error();
+      const result = await res.json() as ResonanceResult;
+      if (signalDelta || sequence === querySequenceRef.current) {
+        setParagraphs((rows) => rows.map((row) => row.id === result.paragraph.id ? result.paragraph : row));
+      }
+      if (sequence === querySequenceRef.current) {
+        setActiveParagraph(result.paragraph);
+        setParagraphSummary(result.paragraphSummary ?? null);
+        setParagraphSummarySource(result.paragraphSummarySource ?? null);
+        setCapsules(result.capsules);
+        setViewpoint(result.viewpoint);
+        setBubbleText(getResonanceResultBubble(result.capsules.length));
+      }
+      return true;
+    } catch {
+      if (sequence === querySequenceRef.current) {
+        setQueryError('同频信号加载失败，请重试。');
+        setBubbleText('信号有一点波动，等你再试一次。');
+      }
+      return false;
+    } finally {
+      clearTimeout(typing);
+      if (sequence === querySequenceRef.current) {
+        kanshanStateRef.current = 'IDLE';
+        setKanshanState('IDLE');
+        setIsQuerying(false);
+        resetSleepyTimer();
+      }
+    }
+  }, [clearFsmTimer, clearSleepyWakeTimer, demoMode, resetSleepyTimer]);
+
+  const handleSelectParagraph = useCallback((paragraph: ParagraphRecord) => {
+    openPod();
+    if (paragraphRef.current?.id === paragraph.id && !queryError) return;
+    void queryParagraphResonance({ paragraph });
+  }, [openPod, queryError, queryParagraphResonance]);
+
+  const handleToggleSignal = useCallback(async (paragraph: ParagraphRecord, type: SignalType) => {
+    if (signalMutationRef.current) return;
+    signalMutationRef.current = true;
+    setPendingSignal(`${paragraph.id}:${type}`);
+    const existing = userSignals[paragraph.id] ?? [];
+    const wasLit = existing.includes(type);
+    const ok = await queryParagraphResonance({ paragraph, signalType: type, signalDelta: wasLit ? -1 : 1 });
+    if (ok) {
+      const signals = wasLit ? existing.filter((item) => item !== type) : [...existing, type];
+      const next = { ...userSignals };
+      if (signals.length > 0) next[paragraph.id] = signals;
+      else delete next[paragraph.id];
+      setUserSignals(next);
+      persistUserSignals(next);
+    }
+    signalMutationRef.current = false;
+    setPendingSignal(null);
+  }, [persistUserSignals, queryParagraphResonance, userSignals]);
+
+  async function handleCreateCapsule(signalType: SignalType, content: string): Promise<{ ok: boolean; error?: string }> {
+    const paragraph = paragraphRef.current;
+    if (!paragraph) return { ok: false, error: '请先选择一个段落' };
+    try {
+      const res = await appFetch('/api/capsule/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paragraphId: paragraph.id, signalType, content }),
+      });
+      const data = await res.json() as { capsules?: TimeCapsuleRecord[]; paragraph?: ParagraphRecord; error?: string };
+      if (!res.ok || !data.capsules || !data.paragraph) return { ok: false, error: data.error || '封存失败' };
+      const updated = data.paragraph;
+      setParagraphs((rows) => rows.map((row) => row.id === updated.id ? updated : row));
+      if (paragraphRef.current?.id !== updated.id) return { ok: true };
+      setCapsules(data.capsules);
+      setActiveParagraph(updated);
+      clearFsmTimer();
+      setKanshanState('DRIBBLING');
+      setBubbleText(standalone ? '收到！你的批注已保存在这台设备。' : KANSHAN_ASSETS.DRIBBLING.defaultBubble);
+      fsmTimerRef.current = setTimeout(() => {
+        setKanshanState('IDLE');
+        setBubbleText(KANSHAN_ASSETS.IDLE.defaultBubble);
+      }, FSM_TIMINGS.DRIBBLING_MS);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: '暂时无法封存，请稍后重试。' };
+    }
   }
 
   const currentAuthorKey = getArticleAuthorKey(currentArticle);
@@ -565,7 +617,7 @@ export default function HomePage() {
   const refreshVisibleArticles = useCallback(
     async (overrideSessionId?: string) => {
       const sid = overrideSessionId ?? getOrCreateSessionId();
-      const res = await fetch(
+      const res = await appFetch(
         `/api/article/parse?sessionId=${encodeURIComponent(sid)}`
       );
       if (!res.ok) return;
@@ -584,18 +636,21 @@ export default function HomePage() {
   async function handleZhihuLoginClick() {
     setAuthNotice(null);
     if (authStatus?.authenticated) {
-      await fetch('/api/auth/zhihu?action=logout');
-      const oldSid = ephemeralSessionIdRef.current;
-      if (oldSid) {
-        await fetch(`/api/article/parse?sessionId=${encodeURIComponent(oldSid)}`, {
-          method: 'DELETE',
-        });
+      try {
+        const logout = await appFetch('/api/auth/zhihu?action=logout');
+        if (!logout.ok) throw new Error();
+        const oldSid = ephemeralSessionIdRef.current;
+        if (oldSid) {
+          await appFetch(`/api/article/parse?sessionId=${encodeURIComponent(oldSid)}`, { method: 'DELETE' });
+        }
+        const nextSid = createEphemeralSessionId();
+        ephemeralSessionIdRef.current = nextSid;
+        setEphemeralSessionId(nextSid);
+        setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: null } : prev));
+        await refreshVisibleArticles(nextSid);
+      } catch {
+        setAuthNotice('无法完成退出，请检查连接后重试。');
       }
-      const nextSid = createEphemeralSessionId();
-      ephemeralSessionIdRef.current = nextSid;
-      setEphemeralSessionId(nextSid);
-      setAuthStatus((prev) => (prev ? { ...prev, authenticated: false, user: null } : prev));
-      await refreshVisibleArticles(nextSid);
       return;
     }
 
@@ -620,7 +675,7 @@ export default function HomePage() {
     setIsAuthorizing(true);
     setAuthModalError(null);
     try {
-      const res = await fetch('/api/auth/zhihu?action=demo_login');
+      const res = await appFetch('/api/auth/zhihu?action=demo_login');
       const data = (await res.json()) as AuthStatus & { error?: string };
       if (!res.ok || !data.authenticated || !data.user) {
         setAuthModalError(data.error || '演示授权失败，请稍后重试。');
@@ -649,15 +704,6 @@ export default function HomePage() {
       ? 'demo'
       : 'zhihu'
     : 'guest';
-  const prewarmedArticles = useMemo(
-    () => articles.filter((art) => art.is_prewarmed === 1),
-    [articles]
-  );
-  const personalArticles = useMemo(
-    () => articles.filter((art) => art.is_prewarmed === 0),
-    [articles]
-  );
-
   const litParagraphIds = useMemo(
     () =>
       paragraphs
@@ -670,231 +716,77 @@ export default function HomePage() {
     litParagraphIds.includes(p.id)
   );
 
+  const openShare = useCallback(() => setIsShareOpen(true), []);
+
   return (
-    <div className="min-h-screen bg-[#F6F8FA]">
-      {/* Top Navigation Bar */}
-      <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/90 backdrop-blur-md">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0066FF] text-white shadow-sm">
-              <Radio className="h-5 w-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-base font-bold tracking-tight text-slate-900">
-                  看山同频舱
-                </span>
-                <span className="hidden rounded-full bg-[#EBF3FF] px-2 py-0.5 text-[11px] font-semibold text-[#0066FF] sm:inline">
-                  知乎灵魂共振器
-                </span>
-                {demoMode && (
-                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                    离线演示模式（Demo Fallback）
-                  </span>
-                )}
-              </div>
-            </div>
-          </div>
+    <div className="reader-shell" data-panel={panel}>
+      <ReaderNavigation articles={articles} article={currentArticle} panel={panel} markedCount={litParagraphIds.length}
+        hasParagraph={Boolean(activeParagraph)} standalone={standalone} demoMode={demoMode}
+        liveAvailable={Boolean(runtimeStatus?.zhihuApiKeyConfigured)} authLabel={authStatus?.user?.name}
+        onRead={openRead} onPod={openPod} onShare={openShare}
+        onImport={() => { getOrCreateSessionId(); setIsImportOpen(true); }}
+        onAuth={() => void handleZhihuLoginClick()} onToggleMode={() => {
+          querySequenceRef.current += 1;
+          queryRequestRef.current?.abort();
+          setDemoMode((previous) => !previous);
+          paragraphRef.current = null;
+          setActiveParagraph(null);
+          setIsQuerying(false);
+          setQueryError(null);
+          setKanshanState('IDLE');
+          setBubbleText(KANSHAN_ASSETS.IDLE.defaultBubble);
+        }}
+        onSelect={loadArticleById} />
+      {authNotice && <p className="reader-error reader-page-notice" role="alert">{authNotice}</p>}
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Prewarmed / Parsed Article Switcher */}
-            <div className="flex items-center gap-1.5">
-              <BookMarked className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-              <select
-                value={currentArticle?.id || ''}
-                onChange={(e) => void loadArticleById(e.target.value)}
-                className="max-w-[230px] truncate rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-2.5 pr-3 text-xs font-medium text-slate-700 focus:border-[#0066FF] focus:outline-none sm:max-w-[300px]"
-              >
-                <optgroup label="精选长文">
-                  {prewarmedArticles.map((art) => (
-                    <option key={art.id} value={art.id}>
-                      ★ {art.title}
-                    </option>
-                  ))}
-                </optgroup>
-                {personalArticles.length > 0 && (
-                  <optgroup
-                    label={
-                      authMode === 'zhihu'
-                        ? '我的私密导入'
-                        : '本次临时导入（退出不保存）'
-                    }
-                  >
-                    {personalArticles.map((art) => (
-                      <option key={art.id} value={art.id}>
-                        {art.title}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                getOrCreateSessionId();
-                setIsImportOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-[#0066FF]/40 hover:text-[#0066FF]"
-            >
-              <PlusCircle className="h-3.5 w-3.5" />
-              解析新文章
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleZhihuLoginClick()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-[#0066FF]/40 hover:text-[#0066FF]"
-            >
-              {authStatus?.authenticated ? (
-                <>
-                  <BadgeCheck className="h-3.5 w-3.5 text-[#0066FF]" />
-                  {authStatus.user?.name}
-                </>
-              ) : (
-                <>
-                  <LogIn className="h-3.5 w-3.5" />
-                  知乎授权
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsShareOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#0066FF] px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-[#005CE6]"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              共振卡 ({litParagraphIds.length}/3)
-            </button>
-          </div>
+      <main className="reader-workspace">
+        <div className="reader-reading">
+          <CompanionBanner standalone={standalone} demoMode={demoMode}
+            stateLabel={KANSHAN_ASSETS[kanshanState].badgeText} onOpen={openPod} />
+          <ArticleReader article={currentArticle} paragraphs={paragraphs}
+            activeParagraphId={activeParagraph?.id ?? null} markedCount={litParagraphIds.length}
+            userSignals={userSignals} isFollowingAuthor={isFollowingAuthor}
+            isLoading={isLoading} error={loadError} pendingSignalId={pendingSignal}
+            onRetry={() => setBootstrapAttempt((previous) => previous + 1)}
+            onToggleFollowAuthor={handleToggleFollowAuthor} onSelectParagraph={handleSelectParagraph}
+            onToggleSignal={handleToggleSignal} onOpenShareModal={openShare} />
+          {queryError && panel === 'read' && <p className="reader-toast" role="status">{queryError}</p>}
         </div>
-
-        {authNotice && (
-          <div className="border-t border-amber-200 bg-amber-50 px-4 py-1.5 text-center text-xs text-amber-900">
-            {authNotice}
-          </div>
-        )}
-      </header>
-
-      {/* Main Dual-Column Workspace */}
-      <main className="mx-auto grid max-w-7xl grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
-        <div className="lg:col-span-7 xl:col-span-8">
-          <ArticleReader
-            article={currentArticle}
-            paragraphs={paragraphs}
-            activeParagraphId={activeParagraph?.id ?? null}
-            litParagraphIds={litParagraphIds}
-            userSignals={userSignals}
-            isFollowingAuthor={isFollowingAuthor}
-            onToggleFollowAuthor={handleToggleFollowAuthor}
-            onSelectParagraph={handleSelectParagraph}
-            onToggleSignal={handleToggleSignal}
-            onOpenShareModal={() => setIsShareOpen(true)}
-          />
-        </div>
-
-        <div className="lg:col-span-5 xl:col-span-4">
-          <KanshanPod
-            kanshanState={kanshanState}
-            bubbleText={bubbleText}
-            activeParagraph={activeParagraph}
-            paragraphSummary={paragraphSummary}
-            paragraphSummarySource={paragraphSummarySource}
-            articleSourceUrl={currentArticle?.source_url}
-            capsules={capsules}
-            viewpoint={viewpoint}
-            isQuerying={isQuerying}
-            demoMode={demoMode}
-            onTriggerSleepyPreview={enterSleepyMode}
-            onWakeFromSleepy={wakeFromSleepy}
-            onCreateCapsule={handleCreateCapsule}
-            onDeepZhida={() => {
-              if (activeParagraph) {
-                void queryParagraphResonance({
-                  paragraph: activeParagraph,
-                  signalType: 'debate',
-                  forceDeepZhida: true,
-                });
-              }
+        <div id="kanshan-pod" className="reader-pod" tabIndex={-1}>
+          <KanshanPod kanshanState={kanshanState} bubbleText={bubbleText} activeParagraph={activeParagraph}
+            paragraphSummary={paragraphSummary} paragraphSummarySource={paragraphSummarySource}
+            articleSourceUrl={currentArticle?.source_url} capsules={capsules} viewpoint={viewpoint}
+            isQuerying={isQuerying} demoMode={demoMode} standalone={standalone} queryError={queryError}
+            onRead={openRead} onRetry={() => {
+              if (activeParagraph) void queryParagraphResonance({ paragraph: activeParagraph });
             }}
-          />
+            onTriggerSleepyPreview={enterSleepyMode} onWakeFromSleepy={wakeFromSleepy}
+            onCreateCapsule={handleCreateCapsule} onDeepZhida={() => {
+              if (activeParagraph) void queryParagraphResonance({ paragraph: activeParagraph, signalType: 'debate', forceDeepZhida: true });
+            }} />
         </div>
       </main>
 
-      {/* Bottom-right Discreet Demo / Live Mode Switch */}
-      <div className="fixed bottom-4 right-4 z-40">
-        <button
-          type="button"
-          onClick={() => setDemoMode((prev) => !prev)}
-          title="切换 Live API 与 Offline Demo 兜底模式"
-          className={`flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-semibold shadow-md backdrop-blur-md transition ${
-            demoMode
-              ? 'border-amber-300 bg-amber-50/95 text-amber-900 hover:bg-amber-100'
-              : 'border-emerald-300 bg-emerald-50/95 text-emerald-900 hover:bg-emerald-100'
-          }`}
-        >
-          <span
-            className={`h-2 w-2 rounded-full ${
-              demoMode ? 'bg-amber-500' : 'bg-emerald-500'
-            }`}
-          />
-          <span>{demoMode ? 'Offline Demo 模式' : 'Live API 模式'}</span>
-          {!demoMode && !runtimeStatus?.zhihuApiKeyConfigured && (
-            <span className="text-[10px] font-normal text-amber-700">(未配 Key 将降级)</span>
-          )}
-        </button>
-      </div>
-
-      {/* Modals */}
-      <ArticleImportModal
-        isOpen={isImportOpen}
-        demoMode={demoMode}
-        sessionId={ephemeralSessionId}
-        authMode={authMode}
-        onClose={() => setIsImportOpen(false)}
-        onParsed={(article, parsedParagraphs) => {
-          setArticles((prev) => [
-            article,
-            ...prev.filter((item) => item.id !== article.id),
-          ]);
-          setCurrentArticle(article);
-          setParagraphs(parsedParagraphs);
-          setActiveParagraph(null);
-          setParagraphSummary(null);
-          setParagraphSummarySource(null);
-          setCapsules([]);
-          setViewpoint(null);
-          triggerGreeting(article.active_readers_count);
-        }}
-      />
-
-      <ResonanceShareModal
-        isOpen={isShareOpen}
-        article={currentArticle}
-        highlightedParagraphs={
-          highlightedParagraphs.length > 0
-            ? highlightedParagraphs
-            : paragraphs.slice(0, 1)
-        }
-        onClose={() => setIsShareOpen(false)}
-      />
-
-      <ZhihuAuthPromptModal
-        isOpen={isAuthModalOpen}
-        authorName={authModalAuthorName}
-        oauthConfigured={Boolean(authStatus?.oauthConfigured)}
-        isAuthorizing={isAuthorizing}
-        errorMessage={authModalError}
-        onAuthorize={handleOAuthAuthorize}
-        onDemoAuthorize={() => void handleDemoAuthorize()}
-        onClose={() => {
-          setIsAuthModalOpen(false);
-          setPendingFollowAuthorKey(null);
-          setAuthModalError(null);
-        }}
-      />
+      <Suspense fallback={<p className="reader-toast" role="status">正在打开…</p>}>
+        {isImportOpen && <ArticleImportModal isOpen demoMode={demoMode} sessionId={ephemeralSessionId}
+          authMode={authMode} standalone={standalone} onClose={() => setIsImportOpen(false)}
+          onParsed={(article, parsedParagraphs) => {
+            articleRequestRef.current?.abort();
+            setArticles((previous) => [article, ...previous.filter((item) => item.id !== article.id)]);
+            showArticle(article, parsedParagraphs);
+          }} />}
+        {isShareOpen && <ResonanceShareModal isOpen article={currentArticle} standalone={standalone}
+          highlightedParagraphs={highlightedParagraphs.length ? highlightedParagraphs : paragraphs.slice(0, 1)}
+          highlightCount={litParagraphIds.length} onClose={() => setIsShareOpen(false)} />}
+        {isAuthModalOpen && <ZhihuAuthPromptModal isOpen authorName={authModalAuthorName} standalone={standalone}
+          oauthConfigured={Boolean(authStatus?.oauthConfigured)} isAuthorizing={isAuthorizing} errorMessage={authModalError}
+          onAuthorize={handleOAuthAuthorize} onDemoAuthorize={() => void handleDemoAuthorize()}
+          onClose={() => {
+            setIsAuthModalOpen(false);
+            setPendingFollowAuthorKey(null);
+            setAuthModalError(null);
+          }} />}
+      </Suspense>
     </div>
   );
 }

@@ -1,16 +1,8 @@
 'use client';
 
-import React from 'react';
+import React, { memo } from 'react';
 import {
-  BookOpen,
-  Check,
-  ExternalLink,
-  Flame,
-  HelpCircle,
-  MessageSquareWarning,
-  Sparkles,
-  UserPlus,
-  Users,
+  AudioLines, BookOpen, Check, Clock3, ExternalLink, Flame, HelpCircle, MessageSquareWarning, Sparkles, UserPlus,
 } from 'lucide-react';
 import type { ArticleRecord, ParagraphRecord, SignalType } from '@/lib/db';
 
@@ -18,284 +10,117 @@ interface ArticleReaderProps {
   article: ArticleRecord | null;
   paragraphs: ParagraphRecord[];
   activeParagraphId: string | null;
-  litParagraphIds: string[];
+  markedCount: number;
   userSignals: Record<string, SignalType[]>;
   isFollowingAuthor: boolean;
+  isLoading: boolean;
+  error: string | null;
+  pendingSignalId: string | null;
+  onRetry: () => void;
   onToggleFollowAuthor: () => void;
   onSelectParagraph: (paragraph: ParagraphRecord) => void;
   onToggleSignal: (paragraph: ParagraphRecord, signalType: SignalType) => void;
   onOpenShareModal: () => void;
 }
 
-const SIGNAL_BUTTONS: Array<{
-  type: SignalType;
-  label: string;
-  Icon: React.ComponentType<{ className?: string }>;
-  activeClass: string;
-  idleClass: string;
-  countKey: 'resonance_count' | 'confused_count' | 'debate_count';
-}> = [
-  {
-    type: 'resonance',
-    label: '共鸣',
-    Icon: Flame,
-    activeClass: 'border-rose-500 bg-rose-500 text-white shadow-xs',
-    idleClass:
-      'border-slate-200/90 bg-white text-slate-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600',
-    countKey: 'resonance_count',
-  },
-  {
-    type: 'confused',
-    label: '疑惑',
-    Icon: HelpCircle,
-    activeClass: 'border-amber-500 bg-amber-500 text-white shadow-xs',
-    idleClass:
-      'border-slate-200/90 bg-white text-slate-600 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700',
-    countKey: 'confused_count',
-  },
-  {
-    type: 'debate',
-    label: '杠一下',
-    Icon: MessageSquareWarning,
-    activeClass: 'border-indigo-500 bg-indigo-500 text-white shadow-xs',
-    idleClass:
-      'border-slate-200/90 bg-white text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700',
-    countKey: 'debate_count',
-  },
-];
+const SIGNALS = [
+  { type: 'resonance', label: '共鸣', Icon: Flame, count: 'resonance_count' },
+  { type: 'confused', label: '疑惑', Icon: HelpCircle, count: 'confused_count' },
+  { type: 'debate', label: '杠一下', Icon: MessageSquareWarning, count: 'debate_count' },
+] as const;
+const EMPTY_SIGNALS: SignalType[] = [];
+
+const Paragraph = memo(function Paragraph({
+  paragraph, index, isActive, signals, pendingSignalId, onSelect, onSignal,
+}: {
+  paragraph: ParagraphRecord; index: number; isActive: boolean; signals: SignalType[];
+  pendingSignalId: string | null;
+  onSelect: ArticleReaderProps['onSelectParagraph']; onSignal: ArticleReaderProps['onToggleSignal'];
+}) {
+  return (
+    <section className="reader-paragraph" data-active={isActive} aria-label={`第 ${index + 1} 段`}>
+      <div className="reader-paragraph-header">
+        <span><i />第 {index + 1} 段{signals.length > 0 && <Check size={13} aria-label="已点亮" />}</span>
+        <button type="button" className="reader-paragraph-open" onClick={() => onSelect(paragraph)}
+          aria-label={`查看第 ${index + 1} 段同频`}>
+          <AudioLines size={17} aria-hidden="true" />看同频
+        </button>
+      </div>
+      <div className="reader-paragraph-copy">
+        {paragraph.content.split('\n').filter(Boolean).map((line, index) => <p key={index}>{line}</p>)}
+      </div>
+      <div className="reader-signal-row" aria-label="段落信号">
+        {SIGNALS.map(({ type, label, Icon, count }) => (
+          <button type="button" key={type} data-signal={type} aria-pressed={signals.includes(type)}
+            disabled={pendingSignalId === type} aria-label={`第 ${index + 1} 段 ${label}`}
+            onClick={() => onSignal(paragraph, type)}>
+            <Icon size={17} aria-hidden="true" /><span>{label}</span><small>{paragraph[count]}</small>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+});
 
 export default function ArticleReader({
-  article,
-  paragraphs,
-  activeParagraphId,
-  litParagraphIds,
-  userSignals,
-  isFollowingAuthor,
-  onToggleFollowAuthor,
-  onSelectParagraph,
-  onToggleSignal,
-  onOpenShareModal,
+  article, paragraphs, activeParagraphId, markedCount, userSignals, isFollowingAuthor, isLoading, error,
+  pendingSignalId, onRetry, onToggleFollowAuthor, onSelectParagraph, onToggleSignal, onOpenShareModal,
 }: ArticleReaderProps) {
   if (!article) {
     return (
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-12 text-center shadow-sm">
-        <BookOpen className="mx-auto mb-3 h-10 w-10 text-slate-300" />
-        <p className="text-base font-medium text-slate-600">正在加载知乎精选长文…</p>
+      <div className="reader-empty" role="status">
+        <BookOpen size={32} aria-hidden="true" />
+        <p>{error || (isLoading ? '正在打开精选文章…' : '暂无文章，打开书架导入一篇吧。')}</p>
+        {error && <button className="reader-secondary-button" type="button" onClick={onRetry}>重新加载</button>}
       </div>
     );
   }
-
-  const litCount = litParagraphIds.length;
-  const shareUnlocked = litCount >= 3;
+  const readingMinutes = Math.max(1, Math.ceil(paragraphs.reduce((sum, item) => sum + item.content.length, 0) / 380));
 
   return (
-    <article className="space-y-6">
-      {/* Editorial Article Header */}
-      <header className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm sm:p-8">
-        <div className="mb-4 flex flex-wrap items-center gap-2">
-          <span
-            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium ${
-              article.is_prewarmed
-                ? 'bg-[#EBF3FF] text-[#0066FF]'
-                : 'bg-emerald-50 text-emerald-700'
-            }`}
-          >
-            <Sparkles className="h-3 w-3" />
-            {article.is_prewarmed ? '预热精选长文' : '自定义长文'}
-          </span>
-          <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs text-slate-600">
-            <Users className="h-3 w-3 text-[#0066FF]" />
-            {article.active_readers_count.toLocaleString()} 位知友已留下一束同频信号
-          </span>
+    <article className="reader-article">
+      <header className="reader-article-header">
+        <div className="reader-article-meta">
+          <span>{article.is_prewarmed ? '精选阅读' : '导入文章'}</span>
+          <span><Clock3 size={14} aria-hidden="true" />约 {readingMinutes} 分钟</span>
         </div>
-
-        <h1 className="text-2xl font-bold leading-snug tracking-tight text-slate-900 sm:text-[26px]">
-          {article.title}
-        </h1>
-
-        <div className="mt-4 flex items-center justify-between gap-3 border-t border-slate-100 pt-4 sm:gap-4">
-          <div className="flex min-w-0 items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#0066FF] to-sky-400 text-sm font-bold text-white shadow-sm">
-              {article.author_name.slice(0, 1)}
-            </div>
-            <div className="min-w-0">
-              <div className="truncate text-sm font-semibold text-slate-800">
-                {article.author_name}
-              </div>
-              <div className="truncate text-xs text-slate-500">
-                {article.author_badge || '知乎答主'}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex w-[86px] shrink-0 items-center sm:w-[96px]">
-            <button
-              type="button"
-              onClick={onToggleFollowAuthor}
-              title={isFollowingAuthor ? '已关注，点击取消关注' : '关注作者'}
-              className={
-                isFollowingAuthor
-                  ? 'flex w-full items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-100 px-2.5 py-1.5 text-xs font-semibold text-slate-600 transition hover:border-slate-300 hover:bg-slate-200/80 active:scale-95'
-                  : 'flex w-full items-center justify-center gap-1 rounded-lg border border-[#0066FF] bg-[#0066FF] px-2.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-[#005CE6] active:scale-95'
-              }
-            >
-              {isFollowingAuthor ? (
-                <>
-                  <Check className="h-3.5 w-3.5 shrink-0" />
-                  <span>已关注</span>
-                </>
-              ) : (
-                <>
-                  <UserPlus className="h-3.5 w-3.5 shrink-0" />
-                  <span>关注</span>
-                </>
-              )}
-            </button>
-          </div>
+        <h1>{article.title}</h1>
+        <div className="reader-author">
+          <span className="reader-avatar" aria-hidden="true">{Array.from(article.author_name)[0]}</span>
+          <div className="reader-author-copy"><strong>{article.author_name}</strong><small>{article.author_badge || '知乎答主'}</small></div>
+          <button type="button" className="reader-secondary-button" aria-pressed={isFollowingAuthor} onClick={onToggleFollowAuthor}>
+            {isFollowingAuthor ? <Check size={16} aria-hidden="true" /> : <UserPlus size={16} aria-hidden="true" />}
+            {isFollowingAuthor ? '已关注' : '关注'}
+          </button>
         </div>
       </header>
 
-      {/* Continuous Paragraph Stream with Left Signal Rail */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-sm sm:p-8">
-        <div className="mb-5 flex items-center justify-end border-b border-slate-100 pb-3">
-          <span className="hidden shrink-0 text-xs text-slate-400 sm:inline">
-            共 {paragraphs.length} 段
-          </span>
+      <div className="reader-body">
+        <div className="reader-body-heading">
+          <h2>正文</h2>
+          <span>共 {paragraphs.length} 段</span>
         </div>
-
-        <div className="space-y-3">
-          {paragraphs.map((paragraph, idx) => {
-            const isActive = paragraph.id === activeParagraphId;
-            const toggledSignals = userSignals[paragraph.id] ?? [];
-            const isLit = toggledSignals.length > 0 || litParagraphIds.includes(paragraph.id);
-
-            return (
-              <section
-                key={paragraph.id}
-                onClick={() => onSelectParagraph(paragraph)}
-                className={`group flex cursor-pointer items-start gap-3 rounded-xl border px-3 py-3.5 transition-all duration-150 sm:gap-4 sm:px-4 ${
-                  isActive
-                    ? 'border-[#0066FF]/40 bg-[#EBF3FF]/35 shadow-2xs'
-                    : isLit
-                      ? 'border-blue-100 bg-blue-50/20 hover:border-[#0066FF]/30'
-                      : 'border-transparent hover:border-slate-200/70 hover:bg-slate-50/60'
-                }`}
-              >
-                {/* Left Vertical Signal Lamp Rail */}
-                <div
-                  className="flex w-[86px] shrink-0 flex-col gap-1.5 pt-0.5 sm:w-[96px]"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {SIGNAL_BUTTONS.map(({ type, label, Icon, activeClass, idleClass, countKey }) => {
-                    const isSelected = toggledSignals.includes(type);
-                    const count = paragraph[countKey];
-                    return (
-                      <button
-                        key={type}
-                        type="button"
-                        onClick={() => onToggleSignal(paragraph, type)}
-                        title={isSelected ? '已点击，再次点击取消' : `点亮「${label}」`}
-                        className={`flex w-full items-center justify-between rounded-lg border px-2 py-1 text-[11px] font-medium transition active:scale-95 ${
-                          isSelected ? activeClass : idleClass
-                        }`}
-                      >
-                        <span className="inline-flex items-center gap-1">
-                          <Icon className="h-3 w-3 shrink-0" />
-                          {label}
-                        </span>
-                        <span
-                          className={`text-[10px] font-semibold tabular-nums ${
-                            isSelected ? 'text-white/95' : 'text-slate-400'
-                          }`}
-                        >
-                          {count}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Right Continuous Paragraph Body */}
-                <div className="min-w-0 flex-1">
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-medium text-slate-400">
-                      第 {idx + 1} 段
-                    </span>
-                    {isLit && (
-                      <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
-                        已点亮
-                      </span>
-                    )}
-                  </div>
-                  <div className="space-y-2.5 text-[16px] leading-[1.85] text-slate-800">
-                    {paragraph.content.split('\n').map((line, lineIdx) => (
-                      <p key={lineIdx}>{line}</p>
-                    ))}
-                  </div>
-                </div>
-              </section>
-            );
-          })}
-        </div>
-
-        {/* Bottom Original Zhihu Link Bar */}
-        <div className="mt-6 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4 text-xs text-slate-500">
-          {article.source_url ? (
-            <>
-              <span>本文精读内容来自知乎原帖</span>
-              <a
-                href={article.source_url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 font-medium text-[#0066FF] transition hover:underline"
-              >
-                前往查看知乎原文：{article.source_url}
-                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-              </a>
-            </>
-          ) : (
-            <span>
-              当前为离线演示示例长文；通过右上角「解析新文章」导入真实知乎帖子后，原文链接将显示于此处。
-            </span>
-          )}
-        </div>
+        {paragraphs.map((paragraph, index) => (
+          <Paragraph key={paragraph.id} paragraph={paragraph} index={index}
+            isActive={paragraph.id === activeParagraphId} signals={userSignals[paragraph.id] ?? EMPTY_SIGNALS}
+            pendingSignalId={pendingSignalId?.startsWith(`${paragraph.id}:`) ? pendingSignalId.slice(paragraph.id.length + 1) : null}
+            onSelect={onSelectParagraph} onSignal={onToggleSignal} />
+        ))}
+        {article.source_url && <div className="reader-source">
+          <a href={article.source_url} target="_blank" rel="noreferrer">
+            查看知乎原文<ExternalLink size={14} aria-hidden="true" />
+          </a>
+        </div>}
       </div>
 
-      {/* End-of-article Resonance Share Card CTA */}
-      <footer
-        className={`rounded-2xl border p-6 transition-all ${
-          shareUnlocked
-            ? 'border-[#0066FF]/30 bg-gradient-to-r from-[#EBF3FF] via-white to-sky-50 shadow-sm'
-            : 'border-slate-200/80 bg-white shadow-sm'
-        }`}
-      >
-        <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="inline-flex items-center gap-1 rounded-full bg-[#0066FF] px-2.5 py-0.5 text-xs font-semibold text-white">
-                <Sparkles className="h-3 w-3" />
-                {shareUnlocked ? '同频共振彩蛋已解锁！' : '同频阅读进度'}
-              </span>
-              <span className="text-xs font-medium text-slate-500">
-                已点亮 {litCount} / 3 个段落
-              </span>
-            </div>
-            <h3 className="mt-2 text-base font-bold text-slate-900">
-              {shareUnlocked
-                ? '你已与这篇长文产生深度同频，生成专属《知乎同频共振卡》吧！'
-                : '点亮任意 3 个段落即可解锁共振彩蛋，也可以随时预览并导出分享卡'}
-            </h3>
-          </div>
-
-          <button
-            type="button"
-            onClick={onOpenShareModal}
-            className="inline-flex shrink-0 items-center gap-2 rounded-xl bg-[#0066FF] px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-[#005CE6] active:scale-95"
-          >
-            <Sparkles className="h-4 w-4" />
-            生成同频共振卡
-          </button>
+      <footer className="reader-share">
+        <div>
+          <strong>{markedCount >= 3 ? '共振彩蛋已解锁' : '阅读共振进度'}</strong>
+          <p>已点亮 {markedCount} 段 · {markedCount >= 3 ? '可生成你的分享卡' : '点亮 3 段解锁彩蛋'}</p>
         </div>
+        <button type="button" className="reader-main-button" onClick={onOpenShareModal}>
+          <Sparkles size={17} aria-hidden="true" />共振卡
+        </button>
       </footer>
     </article>
   );

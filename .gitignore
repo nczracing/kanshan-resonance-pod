@@ -7,6 +7,9 @@ node_modules/
 .next/
 out/
 build/
+mobile-dist/
+.mobile-build/
+mobile-preview.html
 *.tsbuildinfo
 next-env.d.ts
 
