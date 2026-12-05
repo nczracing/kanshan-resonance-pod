@@ -1,5 +1,50 @@
+import { createHash } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { getZhihuSessionUser, ZHIHU_AUTH_COOKIE_NAME } from '@/lib/auth';
+
+interface ZhihuUserProfile {
+  uid: string | null;
+  name: string | null;
+  headline: string | null;
+}
+
+function extractZhihuUserProfile(payload: unknown): ZhihuUserProfile {
+  if (!payload || typeof payload !== 'object') {
+    return { uid: null, name: null, headline: null };
+  }
+  const root = payload as Record<string, unknown>;
+  const source =
+    (root.data && typeof root.data === 'object' ? (root.data as Record<string, unknown>) : null) ||
+    (root.Data && typeof root.Data === 'object' ? (root.Data as Record<string, unknown>) : null) ||
+    (root.user && typeof root.user === 'object' ? (root.user as Record<string, unknown>) : null) ||
+    root;
+
+  const rawUid = source.uid ?? source.id ?? source.url_token ?? source.UrlToken;
+  const rawName = source.fullname ?? source.Fullname ?? source.name;
+  const rawHeadline = source.headline ?? source.Headline;
+
+  return {
+    uid: rawUid !== undefined && rawUid !== null && String(rawUid).trim() ? String(rawUid).trim() : null,
+    name: typeof rawName === 'string' && rawName.trim() ? rawName.trim() : null,
+    headline: typeof rawHeadline === 'string' && rawHeadline.trim() ? rawHeadline.trim() : null,
+  };
+}
+
+async function fetchZhihuUserProfile(
+  headers: Record<string, string>
+): Promise<ZhihuUserProfile> {
+  try {
+    const res = await fetch('https://openapi.zhihu.com/user', {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return { uid: null, name: null, headline: null };
+    return extractZhihuUserProfile(await res.json());
+  } catch {
+    return { uid: null, name: null, headline: null };
+  }
+}
 
 export async function GET(req: NextRequest) {
   const sp = req.nextUrl.searchParams;
@@ -98,45 +143,48 @@ export async function GET(req: NextRequest) {
 
       const tokenJson = (await tokenRes.json()) as {
         access_token?: string;
+        data?: { access_token?: string };
+        Data?: { access_token?: string };
         code?: number;
       };
-      if (!tokenJson.access_token) {
+      const accessToken =
+        tokenJson.access_token ||
+        tokenJson.data?.access_token ||
+        tokenJson.Data?.access_token;
+      if (!accessToken) {
         return NextResponse.json(
           { error: '知乎 OAuth 响应缺少 access_token' },
           { status: 502 }
         );
       }
 
-      const profileRes = await fetch('https://openapi.zhihu.com/user', {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-        signal: AbortSignal.timeout(6000),
-      });
+      const accessSecret =
+        process.env.ZHIHU_ACCESS_SECRET?.trim() || process.env.ZHIHU_API_KEY?.trim();
 
-      const profile = profileRes.ok
-        ? ((await profileRes.json()) as {
-            uid?: number | string;
-            fullname?: string;
-            headline?: string;
-            code?: number;
-          })
-        : {};
-
-      if (!profile.fullname && !profile.uid) {
-        return NextResponse.json(
-          { error: '知乎用户信息接口未返回有效身份信息' },
-          { status: 502 }
-        );
+      let profile: ZhihuUserProfile = { uid: null, name: null, headline: null };
+      if (accessSecret) {
+        profile = await fetchZhihuUserProfile({
+          Authorization: `Bearer ${accessSecret}`,
+          'X-OAuth-Token': accessToken,
+          'X-Request-Timestamp': String(Math.floor(Date.now() / 1000)),
+          'Content-Type': 'application/json',
+        });
+      }
+      if (!profile.name && !profile.uid) {
+        profile = await fetchZhihuUserProfile({
+          Authorization: `Bearer ${accessToken}`,
+        });
       }
 
+      const fallbackUid = `zhihu_${createHash('sha256').update(accessToken).digest('hex').slice(0, 12)}`;
       const userPayload = {
-        uid: String(profile.uid || profile.fullname || 'zhihu_user'),
-        name: profile.fullname || '知乎认证用户',
-        badge: profile.headline || '已同步知乎身份',
+        uid: profile.uid || profile.name || fallbackUid,
+        name: profile.name || '知乎授权用户',
+        badge: profile.headline || '已通过知乎 OAuth 授权',
         isDemo: false,
       };
 
-      const res = NextResponse.redirect(new URL('/', req.url));
+      const res = NextResponse.redirect(new URL('/', redirectUri));
       res.cookies.set(ZHIHU_AUTH_COOKIE_NAME, JSON.stringify(userPayload), {
         httpOnly: true,
         sameSite: 'lax',

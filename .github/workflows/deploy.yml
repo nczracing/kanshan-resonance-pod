@@ -48,6 +48,9 @@ jobs:
         env:
           ZHIHU_ACCESS_SECRET: ${{ secrets.ZHIHU_ACCESS_SECRET }}
           AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
+          ZHIHU_OAUTH_APP_ID: ${{ secrets.ZHIHU_OAUTH_APP_ID }}
+          ZHIHU_OAUTH_APP_KEY: ${{ secrets.ZHIHU_OAUTH_APP_KEY }}
+          ZHIHU_OAUTH_REDIRECT_URI: ${{ secrets.ZHIHU_OAUTH_REDIRECT_URI }}
         run: |
           set -euo pipefail
           APP_DIR="/opt/kanshan-pod"
@@ -71,6 +74,9 @@ jobs:
           env_path = pathlib.Path('/opt/kanshan-pod/.env.local')
           secret = os.environ.get('ZHIHU_ACCESS_SECRET', '').strip()
           agnes_key = os.environ.get('AGNES_API_KEY', '').strip()
+          oauth_app_id = os.environ.get('ZHIHU_OAUTH_APP_ID', '').strip()
+          oauth_app_key = os.environ.get('ZHIHU_OAUTH_APP_KEY', '').strip()
+          oauth_redirect_uri = os.environ.get('ZHIHU_OAUTH_REDIRECT_URI', '').strip()
           lines = env_path.read_text(encoding='utf-8').splitlines() if env_path.exists() else []
 
           kv = {}
@@ -103,6 +109,12 @@ jobs:
           ensure_kv('AGNES_TEMPERATURE', '0.7', overwrite=False)
           if agnes_key:
               ensure_kv('AGNES_API_KEY', agnes_key, overwrite=True)
+          if oauth_app_id:
+              ensure_kv('ZHIHU_OAUTH_APP_ID', oauth_app_id, overwrite=True)
+          if oauth_app_key:
+              ensure_kv('ZHIHU_OAUTH_APP_KEY', oauth_app_key, overwrite=True)
+          if oauth_redirect_uri:
+              ensure_kv('ZHIHU_OAUTH_REDIRECT_URI', oauth_redirect_uri, overwrite=True)
 
           out_lines = [item if kind == 'RAW' else f'{item}={kv[item]}' for kind, item in order]
           env_path.write_text('\n'.join(out_lines) + '\n', encoding='utf-8')
